@@ -1,0 +1,89 @@
+namespace gw
+
+test "paths are joined the way Kong does it" {
+    assert upstream_path("", "/api", true, "/api/users") == "/users"
+    assert upstream_path("", "/api", true, "/api") == "/"
+    assert upstream_path("/v1/", "/api", true, "/api/users") == "/v1/users"
+    assert upstream_path("/v1", "/api", false, "/api/users") == "/v1/api/users"
+}
+
+test "rate limiting counts only allowed requests, per calendar window" {
+    let windows: Map<str, Window> = Map.new()
+    let limits: Vec<Limit> = [Limit { period: "minute", max: 2, seconds: 60 }]
+    assert rate_check(mut windows, "k", limits, 100).0
+    assert rate_check(mut windows, "k", limits, 101).0
+    assert !rate_check(mut windows, "k", limits, 119).0
+    assert rate_check(mut windows, "k", limits, 120).0
+    let month = Limit { period: "month", max: 1, seconds: 2592000 }
+    let year = Limit { period: "year", max: 1, seconds: 31536000 }
+    // 2026-12-27T12:00:00Z, then 2028-02-29T00:00:01Z (a leap day).
+    assert window_start(month, 1798372800) == 1796083200
+    assert window_start(year, 1798372800) == 1767225600
+    assert window_start(month, 1835395201) == 1832976000
+    assert window_start(year, 1835395201) == 1830297600
+}
+
+test "paths are normalised before matching" {
+    assert normalize("/plain/../auth") == "/auth"
+    assert normalize("/%61uth/x") == "/auth/x"
+    assert normalize("/a/%2e%2e/b") == "/b"
+    assert normalize("//auth///x/") == "/auth/x/"
+    assert normalize("/a/./b/..") == "/a/"
+    assert normalize("/a%2fb%20c") == "/a%2Fb%20c"
+    assert normalize("/") == "/"
+}
+
+test "settings that are not implemented are refused" {
+    let refused: Vec<str> = [
+        "plugins:\n- name: acl\n",
+        "plugins:\n- name: rate-limiting\n  config: { minute: 1, policy: redis }\n",
+        "plugins:\n- name: rate-limiting\n  config: { minute: 1, limit_by: header }\n",
+        "plugins:\n- name: key-auth\n  config: { anonymous: x }\n",
+        "plugins:\n- name: ip-restriction\n  config: { allow: 10.0.0.1 }\n",
+        "services:\n- url: http://u\n  routes:\n  - paths: [/a]\n    headers: { x: [y] }\n",
+        "routes: []\n",
+    ]
+    for text in refused {
+        assert (try load(text)).is_err()
+    }
+    let conf = load("services:\n- url: http://u\n  routes:\n  - paths: [/a]\nplugins:\n- name: request-termination\n  enabled: false\n")?
+    assert conf.routes[0].plugins.is_empty()
+}
+
+test "the most specific route wins and unknown plugins are refused" {
+    let conf = load("""
+services:
+- name: s
+  url: http://u:1
+  routes:
+  - name: broad
+    paths: [/a]
+  - name: narrow
+    paths: [/a/b]
+  - name: writes
+    paths: [/a]
+    methods: [POST]
+""")?
+    assert conf.routes[route_index(conf, "GET", "h", "/a/b/c") ?? 99].name == "narrow"
+    assert conf.routes[route_index(conf, "POST", "h", "/a/x") ?? 99].name == "writes"
+    assert route_index(conf, "GET", "h", "/z") is .None
+}
+
+test "cidr matching" {
+    let net = parse_cidr("10.1.2.0/24") ?? Cidr { base: 0, mask: 0 }
+    assert in_any([net], parse_ipv4("10.1.2.200") ?? 0)
+    assert !in_any([net], parse_ipv4("10.1.3.1") ?? 0)
+    assert in_any([parse_cidr("0.0.0.0/0") ?? net], 123)
+    assert parse_cidr("10.0.0.1/33") is .None
+    assert parse_cidr("::1") is .None
+    assert format_ipv4(parse_ipv4("192.168.0.7") ?? 0) == "192.168.0.7"
+}
+
+test "weighted round robin spreads by weight and skips disabled targets" {
+    let order = schedule_of([
+        Target { origin: "a", weight: 300 },
+        Target { origin: "b", weight: 100 },
+        Target { origin: "c", weight: 0 },
+    ])
+    assert order == ["a", "a", "b", "a"]
+}

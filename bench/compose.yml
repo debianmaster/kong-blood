@@ -1,0 +1,43 @@
+name: kongblood
+x-limits: &gateway
+  cpuset: "0-3"
+  ulimits: { nofile: 65536 }
+  volumes: ["./kong.yml:/kong.yml:ro", "./certs:/certs:ro"]
+  depends_on: [upstream]
+services:
+  upstream:
+    image: nginx:1.27-alpine
+    cpuset: "4-7"
+    ulimits: { nofile: 65536 }
+    volumes: ["./upstream.conf:/etc/nginx/nginx.conf:ro", "./data:/data:ro"]
+  kong:
+    <<: *gateway
+    image: kong:3.9
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong.yml
+      KONG_NGINX_WORKER_PROCESSES: "4"
+      KONG_PROXY_ACCESS_LOG: "off"
+      KONG_HEADERS: "off"
+      KONG_PROXY_LISTEN: "0.0.0.0:8000 reuseport backlog=4096, 0.0.0.0:8443 ssl reuseport backlog=4096"
+      KONG_SSL_CERT: /certs/cert.pem
+      KONG_SSL_CERT_KEY: /certs/key.pem
+      KONG_UPSTREAM_KEEPALIVE_POOL_SIZE: "512"
+      KONG_UPSTREAM_KEEPALIVE_MAX_REQUESTS: "1000000"
+      KONG_NGINX_HTTP_KEEPALIVE_REQUESTS: "1000000"
+    ports: ["18000:8000", "18443:8443"]
+  blood:
+    <<: *gateway
+    build: { context: .., dockerfile: bench/Dockerfile.blood }
+    command: ["/kong.yml", "8000", "4", "8443", "/certs/cert.pem", "/certs/key.pem"]
+    ports: ["18001:8000", "18444:8443"]
+  load:
+    image: alpine:3.20
+    networks: { default: { ipv4_address: 172.31.77.10 } }
+    cpuset: "8-13"
+    ulimits: { nofile: 65536 }
+    command: ["sh", "-c", "apk add --no-cache wrk curl && sleep infinity"]
+networks:
+  default:
+    ipam:
+      config: [{ subnet: 172.31.77.0/24 }]

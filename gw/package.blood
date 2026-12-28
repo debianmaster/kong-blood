@@ -1,0 +1,11 @@
+Package {
+    name: "gw"
+    version: "0.1.0"
+    entry: "gw.main"
+    ffi: .Some { value: Ffi { symbols: [] } } // std.os.Libc.getpeername, for the client address
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

@@ -1,0 +1,102 @@
+/// Client addresses and load-balancer arithmetic.
+namespace gw
+
+@derive(Copy)
+pub struct Cidr {
+    pub base: u32,
+    pub mask: u32,
+}
+
+/// `a.b.c.d` as a host-order integer. IPv6 is not handled.
+pub fn parse_ipv4(text: str) -> Option<u32> {
+    let parts = text.split(".")
+    if parts.len() != 4 { return .None }
+    let ip: u64 = 0
+    for part in parts {
+        let octet = std.num.parse_u64(part) catch { _ => 999 }
+        if octet > 255 { return .None }
+        ip = ip * 256 + octet
+    }
+    .Some(ip.to_u32())
+}
+
+/// `a.b.c.d` or `a.b.c.d/n`.
+pub fn parse_cidr(text: str) -> Option<Cidr> {
+    let parts = text.split("/")
+    let ip = parse_ipv4(parts[0]) ?? return .None
+    let bits: u64 = 32
+    if parts.len() == 2 { bits = std.num.parse_u64(parts[1]) catch { _ => 99 } }
+    if parts.len() > 2 || bits > 32 { return .None }
+    let size: u64 = 1
+    for _i in 0..32 - bits {
+        size *= 2
+    }
+    let mask = (4_294_967_296 - size).to_u32()
+    .Some(Cidr { base: ip & mask, mask })
+}
+
+pub fn in_any(list: Vec<Cidr>, ip: u32) -> bool {
+    for c in list {
+        if ip & c.mask == c.base { return true }
+    }
+    false
+}
+
+pub fn format_ipv4(ip: u32) -> str {
+    let n = ip.to_u64()
+    "${n / 16_777_216}.${n / 65_536 % 256}.${n / 256 % 256}.${n % 256}"
+}
+
+/// The address at the other end of `fd`.
+/// ponytail: one getpeername per request; cache it per connection if it shows up in a profile.
+pub fn peer_ip(fd: i32) -> Option<u32> needs { std.os.Libc } {
+    let sin = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+    let len = std.os.SockLen { len: 128 }
+    try {
+        std.os.Libc.getpeername(fd, mut sin, mut len)?
+        match std.os.sockaddr_decode(sin, len.len)? {
+            .V4 { ip, .. } => .Some(ip.bits()),
+            .V6 { .. } => .None,
+        }
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+pub struct Target {
+    pub origin: str,
+    pub weight: u64,
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// One full round of smooth weighted round-robin, so heavy targets are spread out, not bunched.
+pub fn schedule_of(targets: Vec<Target>) -> Vec<str> {
+    let step: u64 = 0
+    for t in targets {
+        step = gcd(t.weight, step)
+    }
+    let out: Vec<str> = []
+    if step == 0 { return out }
+    let total: i64 = 0
+    let weights: Vec<i64> = []
+    let current: Vec<i64> = []
+    for t in targets {
+        let w = (t.weight / step).to_i64()
+        weights.push(w)
+        current.push(0)
+        total += w
+    }
+    for _turn in 0..total.to_u64() {
+        let best: u64 = 0
+        for i in 0..current.len() {
+            current[i] = current[i] + weights[i]
+            if current[i] > current[best] { best = i }
+        }
+        current[best] = current[best] - total
+        out.push(targets[best].origin.clone())
+    }
+    out
+}

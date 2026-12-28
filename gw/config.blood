@@ -1,0 +1,408 @@
+/// Loads the subset of Kong's declarative (DB-less) `kong.yml` that this gateway runs.
+/// Anything outside the subset is refused at load: a setting that would be ignored could be the one
+/// that protects a service.
+namespace gw
+
+pub struct ConfigError {
+    pub message: str,
+}
+
+pub struct Kv {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct Plugin {
+    pub name: str,
+    pub key_names: Vec<str> = [],
+    pub hide_credentials: bool = false,
+    pub key_in_header: bool = true,
+    pub key_in_query: bool = true,
+    pub run_on_preflight: bool = true,
+    pub limits: Vec<Limit> = [],
+    pub by_ip: bool = false,
+    pub hide_client_headers: bool = false,
+    pub add_headers: Vec<Kv> = [],
+    pub status: u64 = 0,
+    pub message: str = "",
+    pub header_name: str = "",
+    pub echo: bool = false,
+    pub allow: Vec<Cidr> = [],
+    pub deny: Vec<Cidr> = [],
+}
+
+/// One (route, path prefix) pair, with its service and effective plugins resolved.
+pub struct Route {
+    pub name: str,
+    /// Empty when the route does not match on the path.
+    pub prefix: str,
+    pub methods: Vec<str>,
+    pub hosts: Vec<str>,
+    pub strip_path: bool,
+    pub preserve_host: bool,
+    pub http: bool,
+    pub https: bool,
+    pub redirect_status: u64,
+    pub connect_ms: u64,
+    pub read_ms: u64,
+    pub retries: u64,
+    /// `http://host:port`, one entry per turn of the load balancer.
+    pub origins: Vec<str>,
+    pub base_path: str,
+    /// In execution order.
+    pub plugins: Vec<Plugin>,
+}
+
+pub struct Credential {
+    pub username: str,
+    pub id: str,
+    pub custom_id: str,
+}
+
+pub struct Conf {
+    /// Sorted most specific first, so the first match wins.
+    pub routes: Vec<Route>,
+    pub keys: Map<str, Credential>,
+}
+
+priv fn bad(move message: str) -> ConfigError { ConfigError { message } }
+
+priv fn is_null(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    if !(doc.kind(id) is .Scalar) { return false }
+    let s = doc.as_str(id) ?? return true
+    s == "" || s == "null" || s == "~" || s == "Null" || s == "NULL"
+}
+
+/// The value under `key`, treating an explicit null as absent.
+priv fn field(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    let node = doc.get(id, key) ?? return .None
+    if is_null(doc, node) { return .None }
+    .Some(node)
+}
+
+/// Refuses a mapping with a key outside `allowed`.
+priv fn only(doc: yaml.Doc, id: yaml.NodeId, allowed: Vec<str>, what: str) fails { ConfigError } {
+    if !(doc.kind(id) is .Map) { fail bad("$what must be a mapping") }
+    let next = doc.first_child(id)
+    loop {
+        let key = next ?? break
+        let name = doc.as_str(key) ?? fail bad("$what has a key that is not text")
+        let known = false
+        for a in allowed {
+            if a == name { known = true }
+        }
+        if !known { fail bad("$what: \"$name\" is not implemented") }
+        let value = doc.next_child(id, key) ?? break
+        next = doc.next_child(id, value)
+    }
+}
+
+priv fn text_at(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<str> fails { ConfigError } {
+    let node = field(doc, id, key) ?? return .None
+    let s = doc.as_str(node) ?? fail bad("$key must be a single value")
+    .Some(s.clone())
+}
+
+priv fn uint_at(doc: yaml.Doc, id: yaml.NodeId, key: str, fallback: u64) -> u64 fails { ConfigError } {
+    let s = text_at(doc, id, key)? ?? return fallback
+    std.num.parse_u64(s) catch {
+        _ => fail bad("$key must be a whole number, got $s"),
+    }
+}
+
+priv fn bool_at(doc: yaml.Doc, id: yaml.NodeId, key: str, fallback: bool) -> bool fails { ConfigError } {
+    let s = text_at(doc, id, key)? ?? return fallback
+    if s == "true" { return true }
+    if s != "false" { fail bad("$key must be true or false, got $s") }
+    false
+}
+
+priv fn items(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Vec<yaml.NodeId> fails { ConfigError } {
+    let out: Vec<yaml.NodeId> = []
+    let seq = field(doc, id, key) ?? return out
+    if !(doc.kind(seq) is .Seq) { fail bad("$key must be a list") }
+    for i in 0..doc.child_count(seq) {
+        if doc.at(seq, i) is .Some(child) { out.push(child) }
+    }
+    out
+}
+
+priv fn strings(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    for node in items(doc, id, key)? {
+        out.push(doc.as_str(node) ?? fail bad("$key must be a list of values"))
+    }
+    out
+}
+
+priv fn cidrs(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Vec<Cidr> fails { ConfigError } {
+    let out: Vec<Cidr> = []
+    for entry in strings(doc, id, key)? {
+        out.push(parse_cidr(entry) ?? fail bad("ip-restriction supports IPv4 and CIDR only, got $entry"))
+    }
+    out
+}
+
+priv fn added_headers(doc: yaml.Doc, cfg: yaml.NodeId, name: str) -> Vec<Kv> fails { ConfigError } {
+    only(doc, cfg, ["add"], "$name config")?
+    let out: Vec<Kv> = []
+    let add = field(doc, cfg, "add") ?? return out
+    only(doc, add, ["headers"], "$name config.add")?
+    for line in strings(doc, add, "headers")? {
+        let colon = line.find(":") catch { _ => fail bad("header \"$line\" is not name:value") }
+        out.push(Kv {
+            name: line[..colon].trim().clone(),
+            value: line[colon + 1..line.len()].trim().clone(),
+        })
+    }
+    out
+}
+
+priv fn default_message(status: u64) -> str {
+    if status == 401 { return "Unauthorized" }
+    if status == 404 { return "Not found" }
+    if status == 405 { return "Method not allowed" }
+    if status == 500 { return "An unexpected error occurred" }
+    if status == 502 { return "Bad Gateway" }
+    if status == 503 { return "Service unavailable" }
+    ""
+}
+
+/// `.None` for a disabled plugin, which then behaves as if it were not written.
+priv fn parse_plugin(doc: yaml.Doc, id: yaml.NodeId) -> Option<Plugin> fails { ConfigError } {
+    only(doc, id, ["name", "config", "enabled", "tags", "instance_name"], "a plugin")?
+    let name = text_at(doc, id, "name")? ?? fail bad("a plugin has no name")
+    let p = Plugin { name: name.clone() }
+    let cfg = field(doc, id, "config")
+    if name == "key-auth" {
+        if cfg is .Some(c) {
+            only(doc, c, ["key_names", "hide_credentials", "key_in_header", "key_in_query", "key_in_body", "run_on_preflight"], "key-auth config")?
+            p.key_names = strings(doc, c, "key_names")?
+            p.hide_credentials = bool_at(doc, c, "hide_credentials", false)?
+            p.key_in_header = bool_at(doc, c, "key_in_header", true)?
+            p.key_in_query = bool_at(doc, c, "key_in_query", true)?
+            p.run_on_preflight = bool_at(doc, c, "run_on_preflight", true)?
+            if bool_at(doc, c, "key_in_body", false)? { fail bad("key-auth key_in_body is not implemented") }
+        }
+        if p.key_names.is_empty() { p.key_names.push("apikey") }
+    } else if name == "rate-limiting" {
+        let c = cfg ?? fail bad("rate-limiting needs a config")
+        only(doc, c, [
+            "second", "minute", "hour", "day", "month", "year", "limit_by", "policy", "fault_tolerant",
+            "hide_client_headers", "error_code", "error_message",
+        ], "rate-limiting config")?
+        let periods: Vec<(str, u64)> = [("second", 1), ("minute", 60), ("hour", 3600), ("day", 86400), ("month", 2592000), ("year", 31536000)]
+        for (period, seconds) in periods {
+            let max = uint_at(doc, c, period, 0)?
+            if max > 0 { p.limits.push(Limit { period: period.clone(), max, seconds }) }
+        }
+        if p.limits.is_empty() { fail bad("rate-limiting sets no limit") }
+        let by = text_at(doc, c, "limit_by")? ?? "consumer"
+        if by != "consumer" && by != "ip" { fail bad("rate-limiting limit_by $by is not implemented") }
+        p.by_ip = by == "ip"
+        let policy = text_at(doc, c, "policy")? ?? "local"
+        if policy != "local" { fail bad("rate-limiting policy $policy is not implemented") }
+        p.hide_client_headers = bool_at(doc, c, "hide_client_headers", false)?
+        p.status = uint_at(doc, c, "error_code", 429)?
+        p.message = text_at(doc, c, "error_message")? ?? "API rate limit exceeded"
+    } else if name == "request-transformer" || name == "response-transformer" {
+        p.add_headers = added_headers(doc, cfg ?? fail bad("$name needs a config"), name)?
+    } else if name == "request-termination" {
+        p.status = 503
+        if cfg is .Some(c) {
+            only(doc, c, ["status_code", "message"], "request-termination config")?
+            p.status = uint_at(doc, c, "status_code", 503)?
+            p.message = text_at(doc, c, "message")? ?? ""
+        }
+        if p.message.is_empty() { p.message = default_message(p.status) }
+    } else if name == "correlation-id" {
+        p.header_name = "Kong-Request-ID"
+        if cfg is .Some(c) {
+            only(doc, c, ["header_name", "echo_downstream", "generator"], "correlation-id config")?
+            if text_at(doc, c, "header_name")? is .Some(h) { p.header_name = h }
+            p.echo = bool_at(doc, c, "echo_downstream", false)?
+        }
+    } else if name == "ip-restriction" {
+        let c = cfg ?? fail bad("ip-restriction needs a config")
+        only(doc, c, ["allow", "deny", "status", "message"], "ip-restriction config")?
+        p.allow = cidrs(doc, c, "allow")?
+        p.deny = cidrs(doc, c, "deny")?
+        if p.allow.is_empty() && p.deny.is_empty() { fail bad("ip-restriction needs allow or deny") }
+        p.status = uint_at(doc, c, "status", 403)?
+        p.message = text_at(doc, c, "message")? ?? ""
+    } else {
+        fail bad("plugin \"$name\" is not implemented")
+    }
+    if !bool_at(doc, id, "enabled", true)? { return .None }
+    .Some(p)
+}
+
+priv fn plugins_of(doc: yaml.Doc, id: yaml.NodeId) -> Vec<Plugin> fails { ConfigError } {
+    let out: Vec<Plugin> = []
+    for node in items(doc, id, "plugins")? {
+        if parse_plugin(doc, node)? is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+/// Kong's plugin priority order; the narrowest scope wins for a given name.
+priv fn effective(route: Vec<Plugin>, service: Vec<Plugin>, global: Vec<Plugin>) -> Vec<Plugin> {
+    let order: Vec<str> = [
+        "correlation-id", "key-auth", "ip-restriction", "rate-limiting", "request-transformer",
+        "response-transformer", "request-termination",
+    ]
+    let out: Vec<Plugin> = []
+    for name in order {
+        if pick(route, name) is .Some(p) {
+            out.push(p)
+        } else if pick(service, name) is .Some(p) {
+            out.push(p)
+        } else if pick(global, name) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn pick(list: Vec<Plugin>, name: str) -> Option<Plugin> {
+    for p in list {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Splits `http://host:port/base` into the origin and the base path.
+priv fn split_url(url: str) -> (str, str) fails { ConfigError } {
+    if !url.starts_with("http://") { fail bad("only http:// upstreams are supported, got $url") }
+    let rest = url[7..url.len()]
+    let slash = rest.find("/") catch { _ => return (url.clone(), "") }
+    (url[..7 + slash].clone(), rest[slash..rest.len()].clone())
+}
+
+/// Upstream name -> one round of its weighted schedule.
+priv fn upstreams_of(doc: yaml.Doc, root: yaml.NodeId) -> Map<str, Vec<str>> fails { ConfigError } {
+    let out: Map<str, Vec<str>> = Map.new()
+    for upstream in items(doc, root, "upstreams")? {
+        only(doc, upstream, ["name", "targets", "algorithm", "tags"], "an upstream")?
+        let name = text_at(doc, upstream, "name")? ?? fail bad("an upstream has no name")
+        let algorithm = text_at(doc, upstream, "algorithm")? ?? "round-robin"
+        if algorithm != "round-robin" { fail bad("upstream algorithm $algorithm is not implemented") }
+        let targets: Vec<Target> = []
+        for target in items(doc, upstream, "targets")? {
+            only(doc, target, ["target", "weight", "tags"], "a target")?
+            let address = text_at(doc, target, "target")? ?? fail bad("a target has no address")
+            targets.push(Target { origin: "http://$address", weight: uint_at(doc, target, "weight", 100)? })
+        }
+        let order = schedule_of(targets)
+        if order.is_empty() { fail bad("upstream $name has no target with a weight") }
+        out.insert(move name, move order)
+    }
+    out
+}
+
+/// Higher is more specific: Kong ranks by how many attributes a route matches on, then path length.
+priv fn rank(r: Route) -> u64 {
+    let attributes: u64 = 0
+    if !r.prefix.is_empty() { attributes += 1 }
+    if !r.methods.is_empty() { attributes += 1 }
+    if !r.hosts.is_empty() { attributes += 1 }
+    attributes * 1_000_000 + r.prefix.len()
+}
+
+pub fn load(text: str) -> Conf fails { ConfigError } {
+    let doc = yaml.parse(text) catch { _ => fail bad("the file is not valid YAML") }
+    let root = doc.root_id() ?? fail bad("the file is empty")
+    only(doc, root, ["_format_version", "_transform", "services", "consumers", "upstreams", "plugins"], "the file")?
+    let global = plugins_of(doc, root)?
+
+    let keys: Map<str, Credential> = Map.new()
+    for consumer in items(doc, root, "consumers")? {
+        only(doc, consumer, ["username", "custom_id", "keyauth_credentials", "tags"], "a consumer")?
+        let username = text_at(doc, consumer, "username")? ?? fail bad("a consumer has no username")
+        let custom_id = text_at(doc, consumer, "custom_id")? ?? ""
+        for cred in items(doc, consumer, "keyauth_credentials")? {
+            only(doc, cred, ["key", "id", "tags"], "a key-auth credential")?
+            let key = text_at(doc, cred, "key")? ?? fail bad("a key-auth credential has no key")
+            let id = text_at(doc, cred, "id")? ?? "${username}-credential"
+            keys.insert(move key, Credential { username: username.clone(), id, custom_id: custom_id.clone() })
+        }
+    }
+
+    let upstreams = upstreams_of(doc, root)?
+    let routes: Vec<Route> = []
+    for service in items(doc, root, "services")? {
+        only(doc, service, ["name", "url", "routes", "plugins", "enabled", "connect_timeout", "read_timeout", "retries", "tags"], "a service")?
+        let url = text_at(doc, service, "url")? ?? fail bad("every service needs a url")
+        let (origin, base_path) = split_url(url)?
+        // A service whose host names an upstream is balanced over that upstream's targets.
+        let authority = origin[7..origin.len()].clone()
+        let host = authority.split(":")[0].clone()
+        let origins: Vec<str> = upstreams.lookup(host) ?? [origin.clone()]
+        let service_plugins = plugins_of(doc, service)?
+        let connect_ms = uint_at(doc, service, "connect_timeout", 60000)?
+        let read_ms = uint_at(doc, service, "read_timeout", 60000)?
+        let retries = uint_at(doc, service, "retries", 5)?
+        let live = bool_at(doc, service, "enabled", true)?
+        for route in items(doc, service, "routes")? {
+            only(doc, route, [
+                "name", "paths", "methods", "hosts", "strip_path", "preserve_host", "protocols",
+                "https_redirect_status_code", "plugins", "tags",
+            ], "a route")?
+            let name = text_at(doc, route, "name")? ?? "route"
+            let paths = strings(doc, route, "paths")?
+            let methods = strings(doc, route, "methods")?
+            let hosts = strings(doc, route, "hosts")?
+            if paths.is_empty() && methods.is_empty() && hosts.is_empty() {
+                fail bad("route $name needs paths, methods or hosts")
+            }
+            for h in hosts {
+                if h.contains("*") || h.contains(":") { fail bad("route host $h is not implemented") }
+            }
+            if paths.is_empty() { paths.push("") }
+            let protocols = strings(doc, route, "protocols")?
+            if protocols.is_empty() {
+                protocols.push("http")
+                protocols.push("https")
+            }
+            let http_on = false
+            let https_on = false
+            for proto in protocols {
+                if proto == "http" {
+                    http_on = true
+                } else if proto == "https" {
+                    https_on = true
+                } else {
+                    fail bad("route protocol $proto is not implemented")
+                }
+            }
+            let redirect_status = uint_at(doc, route, "https_redirect_status_code", 426)?
+            let plugins = effective(plugins_of(doc, route)?, service_plugins, global)
+            let strip_path = bool_at(doc, route, "strip_path", true)?
+            let preserve_host = bool_at(doc, route, "preserve_host", false)?
+            if !live { continue }
+            for path in paths {
+                if path.starts_with("~") { fail bad("regex path $path is not implemented") }
+                if !path.is_empty() && !path.starts_with("/") { fail bad("path $path must start with /") }
+                routes.push(Route {
+                    name: name.clone(),
+                    prefix: path.clone(),
+                    methods: methods.clone(),
+                    hosts: hosts.clone(),
+                    strip_path,
+                    preserve_host,
+                    http: http_on,
+                    https: https_on,
+                    redirect_status,
+                    connect_ms,
+                    read_ms,
+                    retries,
+                    origins: origins.clone(),
+                    base_path: base_path.clone(),
+                    plugins: plugins.clone(),
+                })
+            }
+        }
+    }
+    routes.sort_by({ a, b => std.Ord.cmp(rank(b), rank(a)) })
+    Conf { routes, keys }
+}

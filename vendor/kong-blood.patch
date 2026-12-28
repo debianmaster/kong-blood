@@ -1,0 +1,175 @@
+--- a/app/app.blood
++++ b/app/app.blood
+@@ -15,6 +15,8 @@
+ /// Passing `mut req` through [[App.handle]] lets callers and servers retain and reuse `req.rx`'s
+ /// backing buffer across requests with zero heap allocations.
+ pub struct Request {
++    /// kong-blood patch: socket the request arrived on, or -1.
++    pub peer_fd: i32 = -1,
+     pub head: RequestHead,
+     pub body_span: std.bytes.Span,
+     pub trailers: std.bytes.Span = EMPTY_APP_SPAN,
+--- a/client/client.blood
++++ b/client/client.blood
+@@ -242,6 +242,8 @@
+ priv const REQ_HDR_EXPECT: u8 = 4u8
+ priv const REQ_HDR_TRACE_SECRET: u8 = 8u8
+ priv const REQ_HDR_USER_AGENT: u8 = 16u8
++// kong-blood patch: a reverse proxy may send the client's own Host.
++priv const REQ_HDR_HOST: u8 = 32u8
+ 
+ @overflow(wrap)
+ priv fn scan_req_headers(headers: str) -> Option<u8> {
+@@ -255,7 +257,7 @@
+         let eol: u64 = scan_field_value_inner(bs, colon + 1u64, hlen)
+         if eol + 1u64 >= hlen || bs[eol] != 13u8 || bs[eol + 1u64] != 10u8 { return .None }
+         match colon - at {
+-            4u64 => if is_hdr_host(bs, at) { return .None },
++            4u64 => if is_hdr_host(bs, at) { flags = flags | REQ_HDR_HOST },
+             6u64 => {
+                 let w: u32 = std.bytes.load_u32_le(bs, at) | 0x2020_2020u32
+                 let t: u16 = std.bytes.load_u16_le(bs, at + 4u64) | 0x2020u16
+@@ -343,11 +345,14 @@
+     out.push(mname)
+     out.push(" ")
+     out.push(u.target)
+-    out.push(" HTTP/1.1\r\nHost: ")
+-    out.push(u.host)
+-    if port != def_port {
+-        out.push(":")
+-        out.push_u64(port.to_u64())
++    out.push(" HTTP/1.1")
++    if (hflags & REQ_HDR_HOST) == 0u8 {
++        out.push("\r\nHost: ")
++        out.push(u.host)
++        if port != def_port {
++            out.push(":")
++            out.push_u64(port.to_u64())
++        }
+     }
+     if (hflags & (REQ_HDR_USER_AGENT | REQ_HDR_ACCEPT)) == 0u8 {
+         out.push("\r\nUser-Agent: blood\r\nAccept: ")
+--- a/client/request.blood
++++ b/client/request.blood
+@@ -222,6 +222,8 @@
+ /// consuming `with_*` methods.
+ @derive(std.Eq)
+ pub struct ClientRequest {
++    /// kong-blood patch: requests a reverse proxy sends instead, in order, if connecting fails.
++    pub fallbacks: Vec<ClientRequest> = [],
+     pub method: Method,
+     pub url: str,
+     pub headers: ClientHeaders = ClientHeaders.new(),
+--- a/h1/conn.blood
++++ b/h1/conn.blood
+@@ -159,6 +159,8 @@
+ 
+ /// One connection's bytes and its private phase.
+ pub struct Conn {
++    /// kong-blood patch: the accepted socket, so a proxy can ask who the peer is.
++    pub peer_fd: i32 = -1,
+     /// Received bytes. `rx[..at]` is answered and waits to be dropped (`compact`); `rx[at..]`
+     /// is not yet answered. It holds at most one unfinished request, but a pipelined burst can
+     /// leave several whole ones here while `Writing` (answering stopped at [[PIPE_CAP]]): the
+@@ -289,6 +291,7 @@
+ /// `max_head` and `max_body` clamp to `std.u32.MAX`, and `max_headers` clamps to `std.u16.MAX`.
+ pub fn Conn.with_limits(move c: Conn, limits: http.ConnLimits) -> Conn {
+     let out: Conn = Conn {
++        peer_fd: c.peer_fd,
+         rx: c.rx, at: c.at, scan: c.scan, tx: c.tx, sent: c.sent,
+         state: c.state, moved: c.moved, req_state: c.req_state,
+     }
+--- a/server/app_service.blood
++++ b/server/app_service.blood
+@@ -565,6 +565,7 @@
+                 }
+                 let taken_rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.rx, std.bytes.Bytes.new())
+                 let app_req: Request = Request.from_wire(r2, move taken_rx)
++                app_req.peer_fd = c.peer_fd
+                 let streaming: bool = ServiceDispatchOps.is_stream()
+                 let svc_close: bool = false
+                 let action: StreamAction = if streaming {
+--- a/server/exchange.blood
++++ b/server/exchange.blood
+@@ -1719,7 +1719,10 @@
+                 exchange_remove_pipe(session, conn.raw())
+                 if !r.is_stream_alive(conn) { continue }
+                 buf.clear()
+-                exchange_write_reply(meta, Response.status(status), now.date, .Close, head_only, false, mut buf)
++                // kong-blood patch: Kong's error bodies instead of an empty one.
++                let said: str = if status == 504u16 { "The upstream server is timing out" } else { "An invalid response was received from the upstream server" }
++                let answer: Response = Response.text(status, "{\"message\":\"$said\"}").with_content_type("application/json; charset=utf-8")
++                exchange_write_reply(meta, move answer, now.date, .Close, head_only, false, mut buf)
+                 if buf.len() == 0u64 {
+                     let _ = close_stream_reason_core(mut r, mut t, conn, StreamCloseReason.IoError)
+                 } else {
+--- a/server/pipe.blood
++++ b/server/pipe.blood
+@@ -185,6 +185,8 @@
+     priv ticket_to_idx: Map<u64, u64>,
+     priv pending_opens: Vec<PendingPipeOpen>,
+     priv pending_cancels: Vec<ConnId>,
++    /// kong-blood patch: the next open to try for a connection whose upstream refuses it.
++    priv spares: Map<u64, PendingPipeOpen>,
+ }
+ 
+ priv fn pipe_ticket_key(slot: u32, gen: u32) -> u64 {
+@@ -204,6 +206,7 @@
+         ticket_to_idx: Map.new<u64, u64>(),
+         pending_opens: [],
+         pending_cancels: [],
++        spares: Map.new(),
+     }
+     std.sync.Mutex.new<Option<PipeInner>>(Option.Some(move inner))
+ }
+@@ -613,6 +616,15 @@
+             client_request_zeroize(mut upstream)
+             continue
+         }
++        let backups: Vec<ClientRequest> = std.mem.replace<Vec<ClientRequest>>(mut upstream.fallbacks, [])
++        let _ = inn.spares.remove(conn.raw())
++        try {
++            let next: ClientRequest = backups.remove(0)?
++            next.fallbacks = move backups
++            inn.spares.insert(conn.raw(), PendingPipeOpen { conn, meta, upstream: move next, flight, head_only, minor })
++        } catch {
++            std.NotFound { .. } => (),
++        }
+         let up_method: Method = upstream.method
+         let roots_res: Result<Option<tls.TrustStore>, ClientError> = try {
+             Result.Ok(pipe_load_roots_if_https(mut inn, up_method, upstream.url)?)
+@@ -661,6 +673,7 @@
+                     let (status, headers, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move response)
+                     let pm: PipeMeta = inn.metas[idx]
+                     pipe_strip_hop_by_hop(mut headers)
++                    let _ = inn.spares.remove(pm.conn.raw())
+                     let wants_body: bool = has_representation(status) && !pm.head_only
+                     if wants_body {
+                         let ticket: ReactorTicket = ReactorTicket { slot: eslot, gen: egen }
+@@ -745,6 +758,16 @@
+                         let _ = inn.conn_to_idx.remove(pm.conn.raw())
+                         pipe_put_phase(mut inn, mut core, mut poll, idx, PipePhase.Empty, mut_step_ns)
+                         inn.free.push(idx)
++                        // Only a failure to connect is retried: nothing has reached an upstream yet.
++                        if mut_err is ClientError.Request { kind: RequestError.Connect { .. }, .. }
++                            || mut_err is ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Connect }, .. }
++                        {
++                            if inn.spares.remove(pm.conn.raw()) is .Some(spare) {
++                                client_error_zeroize(move mut_err)
++                                inn.pending_opens.push(move spare)
++                                continue
++                            }
++                        }
+                         let st: u16 = pipe_error_status(mut_err)
+                         client_error_zeroize(move mut_err)
+                         out.push(PipeAction.OpenFailed { conn: pm.conn, meta: pm.meta, status: st, head_only: pm.head_only })
+--- a/server/reactor.blood
++++ b/server/reactor.blood
+@@ -1024,6 +1024,7 @@
+                     continue
+                 }
+                 let accepted_conn: Conn = Conn.open(cfg, now_ms)
++                accepted_conn.peer_fd = fd
+                 accepted_conn.state.flags = accepted_conn.state.flags | STATE_POOL_RX
+                 if slot == r.slots.len() {
+                     r.slots.push(ConnSlot { state: SlotState.Open { fd }, conn: move accepted_conn })

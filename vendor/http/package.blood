@@ -1,0 +1,12 @@
+/// Vendored from anomalyco/blood v0.0.25 `pkg/http` with one change: requests carry `peer_fd`.
+/// See ../kong-blood.patch.
+Package {
+    name: "http"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "html", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

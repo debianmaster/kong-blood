@@ -1,0 +1,185 @@
+_format_version: "3.0"
+consumers:
+- username: bench
+  custom_id: c-42
+  keyauth_credentials:
+  - key: secret-key
+upstreams:
+- name: half-dead
+  targets:
+  - target: upstream:9999
+    weight: 100
+  - target: upstream:9000
+    weight: 100
+- name: pool
+  targets:
+  - target: upstream:9000
+    weight: 300
+  - target: upstream:9001
+    weight: 100
+services:
+- name: half-dead
+  url: http://half-dead
+  routes:
+  - name: half-dead
+    paths: [/half-dead]
+- name: refused
+  url: http://upstream:9999
+  routes:
+  - name: refused
+    paths: [/refused]
+- name: black-hole
+  url: http://172.31.77.250:9000
+  connect_timeout: 1000
+  retries: 0
+  routes:
+  - name: black-hole
+    paths: [/timeout]
+- name: switched-off
+  url: http://upstream:9000
+  enabled: false
+  routes:
+  - name: switched-off
+    paths: [/switched-off]
+- name: with-base
+  url: http://upstream:9000/base
+  routes:
+  - name: based
+    paths: [/based]
+  - name: unstripped
+    paths: [/kept]
+    strip_path: false
+    preserve_host: true
+- name: balanced
+  url: http://pool
+  routes:
+  - name: balanced
+    paths: [/balanced]
+- name: echo
+  url: http://upstream:9000
+  routes:
+  - name: plain
+    paths: [/plain]
+  - name: keyed
+    paths: [/auth]
+    plugins:
+    - name: key-auth
+  - name: full
+    paths: [/full]
+    plugins:
+    - name: key-auth
+    - name: ip-restriction
+      config: { allow: [0.0.0.0/0] }
+    - name: rate-limiting
+      config: { minute: 100000000, policy: local }
+    - name: correlation-id
+      config: { header_name: X-Request-ID, echo_downstream: true }
+    - name: request-transformer
+      config: { add: { headers: ["x-added-upstream:yes"] } }
+    - name: response-transformer
+      config: { add: { headers: ["x-added-downstream:yes"] } }
+  - name: tiny-limit
+    paths: [/limited]
+    plugins:
+    - name: rate-limiting
+      config: { minute: 3, policy: local }
+  - name: blocked
+    paths: [/blocked]
+    plugins:
+    - name: request-termination
+      config: { status_code: 418, message: nope }
+  - name: allow-one
+    paths: [/only-load]
+    plugins:
+    - name: ip-restriction
+      config: { allow: [172.31.77.10] }
+  - name: deny-one
+    paths: [/not-load]
+    plugins:
+    - name: ip-restriction
+      config: { deny: [172.31.77.10/32] }
+  - name: deny-net
+    paths: [/not-net]
+    plugins:
+    - name: ip-restriction
+      config: { deny: [172.31.77.0/24], status: 418, message: go away }
+  - name: ip-limit
+    paths: [/per-ip]
+    plugins:
+    - name: rate-limiting
+      config: { minute: 2, policy: local }
+  - name: hide
+    paths: [/hide]
+    plugins:
+    - name: key-auth
+      config: { hide_credentials: true }
+  - name: no-preflight
+    paths: [/preflight]
+    plugins:
+    - name: key-auth
+      config: { run_on_preflight: false }
+  - name: secure
+    paths: [/secure]
+    protocols: [https]
+  - name: secure-301
+    paths: [/secure301]
+    protocols: [https]
+    https_redirect_status_code: 301
+  - name: insecure
+    paths: [/insecure]
+    protocols: [http]
+  - name: switched-off-plugin
+    paths: [/off]
+    plugins:
+    - name: request-termination
+      enabled: false
+  - name: multi
+    paths: [/multi]
+    plugins:
+    - name: rate-limiting
+      config: { minute: 3, hour: 100, day: 1000, month: 5000, year: 9000 }
+  - name: by-ip
+    paths: [/by-ip]
+    plugins:
+    - name: key-auth
+    - name: rate-limiting
+      config: { day: 1, limit_by: ip, error_code: 418, error_message: slow down }
+  - name: quiet-limit
+    paths: [/quiet]
+    plugins:
+    - name: rate-limiting
+      config: { month: 100, hide_client_headers: true }
+  - name: term-503
+    paths: [/term503]
+    plugins:
+    - name: request-termination
+  - name: term-401
+    paths: [/term401]
+    plugins:
+    - name: request-termination
+      config: { status_code: 401 }
+  - name: rejected-with-headers
+    paths: [/rejected]
+    plugins:
+    - name: key-auth
+    - name: correlation-id
+      config: { header_name: X-Request-ID, echo_downstream: true }
+    - name: response-transformer
+      config: { add: { headers: ["x-added-downstream:yes", "content-type:text/xml"] } }
+  - name: overwrite
+    paths: [/overwrite]
+    plugins:
+    - name: response-transformer
+      config: { add: { headers: ["content-type:text/xml", "x-new:1"] } }
+  - name: pri-broad
+    paths: [/pri]
+  - name: pri-narrow
+    paths: [/pri/sub]
+    strip_path: false
+  - name: pri-get
+    paths: [/pri]
+    methods: [GET]
+    preserve_host: true
+  - name: by-host
+    hosts: [special.test]
+    strip_path: false

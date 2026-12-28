@@ -1,0 +1,218 @@
+/// Pure request-path decisions: matching, path rewriting, rate limiting.
+namespace gw
+
+pub fn route_index(conf: Conf, method: str, host: str, path: str) -> Option<u64> {
+    for i in 0..conf.routes.len() {
+        if !path.starts_with(conf.routes[i].prefix) { continue }
+        if !conf.routes[i].methods.is_empty() && !has(conf.routes[i].methods, method) { continue }
+        if !conf.routes[i].hosts.is_empty() && !has(conf.routes[i].hosts, host) { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn has(list: Vec<str>, wanted: str) -> bool {
+    for item in list {
+        if item == wanted { return true }
+    }
+    false
+}
+
+/// The path sent upstream: the service's base path, then the request path (minus the matched prefix).
+pub fn upstream_path(base: str, prefix: str, strip: bool, path: str) -> str {
+    let rest = if strip { path[prefix.len()..path.len()] } else { path }
+    let out: str = base.clone()
+    if out.ends_with("/") && rest.starts_with("/") {
+        out.push(rest[1..rest.len()])
+    } else if !out.ends_with("/") && !rest.starts_with("/") && !rest.is_empty() {
+        out.push("/")
+        out.push(rest)
+    } else {
+        out.push(rest)
+    }
+    if out.is_empty() { out.push("/") }
+    out
+}
+
+/// Kong's path normalisation, applied before matching so that `/open/../admin` or `/%61dmin`
+/// cannot slip past the plugins of the route they really reach.
+pub fn normalize(path: str) -> str {
+    let decoded = decode_unreserved(path)
+    let kept: Vec<str> = []
+    let parts = decoded.split("/")
+    let trailing = false
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        let last = i + 1 == parts.len()
+        if part == "" || part == "." {
+            if last && i > 0 { trailing = true }
+        } else if part == ".." {
+            if !kept.is_empty() { kept.pop() catch { _ => "" } }
+            if last { trailing = true }
+        } else {
+            kept.push(part)
+        }
+    }
+    let out: str = ""
+    for part in kept {
+        out.push("/")
+        out.push(part)
+    }
+    if trailing || out.is_empty() { out.push("/") }
+    out
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+priv fn unreserved(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126
+}
+
+/// Decodes `%XX` for unreserved characters and upper-cases the hex of the ones left encoded.
+priv fn decode_unreserved(path: str) -> str {
+    if !path.contains("%") { return path.clone() }
+    let raw = std.bytes.of_str(path)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == 37 && i + 2 < raw.len() {
+            if hex_value(raw[i + 1]) is .Some(high) && hex_value(raw[i + 2]) is .Some(low) {
+                let byte = high * 16 + low
+                if unreserved(byte) {
+                    out.push(byte)
+                } else {
+                    out.push(37)
+                    out.push(upper(raw[i + 1]))
+                    out.push(upper(raw[i + 2]))
+                }
+                i += 3
+                continue
+            }
+        }
+        out.push(raw[i])
+        i += 1
+    }
+    std.bytes.to_str(out) ?? path.clone()
+}
+
+priv fn upper(b: u8) -> u8 {
+    if b >= 97 && b <= 102 { b - 32 } else { b }
+}
+
+/// Percent-decoding for query names and values (`+` is a space).
+pub fn query_decode(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == 37 && i + 2 < raw.len() {
+            if hex_value(raw[i + 1]) is .Some(high) && hex_value(raw[i + 2]) is .Some(low) {
+                out.push(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push(if raw[i] == 43 { 32 } else { raw[i] })
+        i += 1
+    }
+    std.bytes.to_str(out) ?? text.clone()
+}
+
+pub struct Limit {
+    pub period: str,
+    pub max: u64,
+    pub seconds: u64,
+}
+
+/// Start of the current window in epoch seconds. Months and years follow the calendar, in UTC.
+pub fn window_start(limit: Limit, now_s: u64) -> u64 {
+    if limit.period != "month" && limit.period != "year" { return now_s - now_s % limit.seconds }
+    // Howard Hinnant's civil-from-days, on a year that starts in March.
+    let days = now_s / 86400
+    let z = days + 719468
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day_of_month = doy - (153 * mp + 2) / 5
+    if limit.period == "month" { return (days - day_of_month) * 86400 }
+    if doy >= 306 { return (days - (doy - 306)) * 86400 }
+    let year = z / 146097 * 400 + yoe
+    let leap: u64 = if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 1 } else { 0 }
+    (days - doy - 59 - leap) * 86400
+}
+
+@derive(Copy)
+pub struct Window {
+    pub start: u64,
+    pub count: u64,
+}
+
+/// Kong's rate check: every window is read first, and the request is counted in all of them only
+/// if none is full. Returns whether it is allowed, and the headers Kong would send.
+/// ponytail: counters for clients that never return are not evicted; Kong's expire.
+pub fn rate_check(mut windows: Map<str, Window>, who: str, limits: Vec<Limit>, now_s: u64) -> (bool, Vec<Kv>) {
+    let used: Vec<u64> = []
+    let full: Vec<bool> = []
+    let stopped = false
+    for l in limits {
+        let count: u64 = 0
+        if windows.lookup("$who|${l.period}") is .Some(w) {
+            if w.start == window_start(l, now_s) { count = w.count }
+        }
+        used.push(count)
+        full.push(count >= l.max)
+        if count >= l.max { stopped = true }
+    }
+    // Kong names one window as "the" blocking one: the last full one it looked at.
+    let blocking: u64 = limits.len()
+    for i in 0..limits.len() {
+        if full[i] { blocking = i }
+    }
+    let headers: Vec<Kv> = []
+    let limit: u64 = 0
+    let window: u64 = 0
+    let remaining: u64 = 0
+    let reset: u64 = 0
+    for i in 0..limits.len() {
+        let max = limits[i].max
+        let seconds = limits[i].seconds
+        let left: u64 = if max > used[i] { max - used[i] } else { 0 }
+        if (!stopped || blocking == i) && left > 0 { left -= 1 }
+        if limit == 0 || left < remaining || (left == remaining && seconds > window) {
+            limit = max
+            window = seconds
+            remaining = left
+            let elapsed = now_s - window_start(limits[i], now_s)
+            reset = if seconds > elapsed { seconds - elapsed } else { 1 }
+        }
+        let label = title(limits[i].period)
+        headers.push(Kv { name: "X-RateLimit-Limit-$label", value: "$max" })
+        headers.push(Kv { name: "X-RateLimit-Remaining-$label", value: "$left" })
+    }
+    headers.push(Kv { name: "RateLimit-Limit", value: "$limit" })
+    headers.push(Kv { name: "RateLimit-Remaining", value: "$remaining" })
+    headers.push(Kv { name: "RateLimit-Reset", value: "$reset" })
+    if stopped {
+        headers.push(Kv { name: "Retry-After", value: "$reset" })
+        return (false, headers)
+    }
+    for i in 0..limits.len() {
+        windows.insert("$who|${limits[i].period}", Window { start: window_start(limits[i], now_s), count: used[i] + 1 })
+    }
+    (true, headers)
+}
+
+priv fn title(period: str) -> str {
+    if period == "second" { return "Second" }
+    if period == "minute" { return "Minute" }
+    if period == "hour" { return "Hour" }
+    if period == "day" { return "Day" }
+    if period == "month" { return "Month" }
+    "Year"
+}

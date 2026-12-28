@@ -1,0 +1,450 @@
+/// A DB-less subset of Kong Gateway's proxy path, one reactor per worker over SO_REUSEPORT.
+namespace gw
+
+priv const ANY_PATH: u32 = 1
+
+
+priv fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+/// Headers the gateway owns: hop-by-hop ones, plus identity headers a client must not forge.
+priv fn dropped(name: str) -> bool {
+    let n = std.text.lower(name)
+    n == "connection" || n == "keep-alive" || n == "transfer-encoding" || n == "content-length"
+        || n == "te" || n == "trailer" || n == "upgrade" || n == "host" || n == "expect"
+        || n.starts_with("proxy-") || n.starts_with("x-consumer-") || n.starts_with("x-credential-")
+        || n.starts_with("x-forwarded-") || n == "x-real-ip"
+}
+
+/// The client's header lines as name/value pairs.
+priv fn client_headers(req: http.Request) -> Vec<Kv> {
+    let out: Vec<Kv> = []
+    let span = req.head().headers
+    let start = span.off.to_u64()
+    let block = std.bytes.to_str(req.rx.view_of()[start..start + span.len.to_u64()]) ?? ""
+    for line in block.split("\r\n") {
+        let colon = line.find(":") catch { _ => continue }
+        out.push(Kv { name: line[..colon].clone(), value: line[colon + 1..line.len()].trim().clone() })
+    }
+    out
+}
+
+/// Every value given for the query parameter `wanted`.
+priv fn query_values(query: str, wanted: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in query.split("&") {
+        let eq = pair.find("=") catch { _ => continue }
+        if query_decode(pair[..eq].clone()) == wanted { out.push(query_decode(pair[eq + 1..pair.len()].clone())) }
+    }
+    out
+}
+
+/// The query without the parameters named in `hidden`.
+priv fn query_without(query: str, hidden: Vec<str>) -> str {
+    let out: str = ""
+    for pair in query.split("&") {
+        let eq = pair.find("=") catch { _ => pair.len() }
+        let name = query_decode(pair[..eq].clone())
+        let drop = false
+        for h in hidden {
+            if h == name { drop = true }
+        }
+        if drop { continue }
+        if !out.is_empty() { out.push("&") }
+        out.push(pair)
+    }
+    out
+}
+
+priv fn reply(status: u16, message: str, move headers: Vec<Kv>) -> http.Outcome {
+    let body = if message.is_empty() { "" } else { "{\"message\":\"$message\"}" }
+    let response = http.Response.text(status, body)
+        .with_content_type("application/json; charset=utf-8")
+    for h in headers {
+        response = response.with_header(h.name, h.value)
+    }
+    http.Outcome.Reply(move response)
+}
+
+/// What the handler knows about a request before the route's plugins run.
+priv struct Arrival {
+    ip: str,
+    ip_bits: u32,
+    scheme: str,
+    port: u16,
+    path: str,
+    /// The path before normalisation.
+    raw_path: str,
+    host: str,
+    bare_host: str,
+    request_tag: str,
+    turn: u64,
+    now_s: u64,
+}
+
+/// Either a finished reply or an upstream request. `down` collects headers to add to whatever
+/// response goes back; `soft` ones only when the response does not already have them.
+priv fn run_route(
+    conf: Conf,
+    at: u64,
+    req: http.Request,
+    seen: Arrival,
+    counters: std.sync.Mutex<Map<str, Window>>,
+    mut down: Vec<Kv>,
+    mut soft: Vec<Kv>,
+) -> http.Outcome {
+    let route = conf.routes[at].clone()
+    let query = std.bytes.to_str(req.query()) ?? ""
+    let headers = client_headers(req)
+    let added: Vec<Kv> = []
+    let hidden: Vec<str> = []
+    let consumer: str = ""
+
+    // Kong applies response-transformer to a plugin's own error responses too.
+    for plugin in route.plugins {
+        if plugin.name == "response-transformer" {
+            for h in plugin.add_headers {
+                soft.push(h.clone())
+            }
+        }
+    }
+
+    for plugin in route.plugins {
+        if plugin.name == "correlation-id" {
+            let given = req.header(plugin.header_name) ?? ""
+            let id = if given.is_empty() { seen.request_tag.clone() } else { given.clone() }
+            if given.is_empty() { added.push(Kv { name: plugin.header_name.clone(), value: id.clone() }) }
+            if plugin.echo { down.push(Kv { name: plugin.header_name.clone(), value: id }) }
+        } else if plugin.name == "key-auth" {
+            if !plugin.run_on_preflight && req.method() is .Options { continue }
+            let key: str = ""
+            for name in plugin.key_names {
+                let found: Vec<str> = []
+                if plugin.key_in_header {
+                    for h in headers {
+                        if h.name.eq_ignore_ascii_case(name) { found.push(h.value.clone()) }
+                    }
+                }
+                if found.is_empty() && plugin.key_in_query { found = query_values(query, name) }
+                if found.len() > 1 { return reply(401, "Duplicate API key found", [Kv { name: "WWW-Authenticate", value: "Key" }]) }
+                if found.len() == 1 {
+                    key = found[0].clone()
+                    if plugin.hide_credentials { hidden.push(name.clone()) }
+                    break
+                }
+            }
+            if key.is_empty() { return reply(401, "No API key found in request", [Kv { name: "WWW-Authenticate", value: "Key" }]) }
+            let cred = conf.keys.lookup(key) ?? return reply(401, "Unauthorized", [Kv { name: "WWW-Authenticate", value: "Key" }])
+            consumer = cred.username.clone()
+            added.push(Kv { name: "X-Consumer-Username", value: cred.username.clone() })
+            added.push(Kv { name: "X-Credential-Identifier", value: cred.id.clone() })
+            if !cred.custom_id.is_empty() { added.push(Kv { name: "X-Consumer-Custom-ID", value: cred.custom_id.clone() }) }
+        } else if plugin.name == "ip-restriction" {
+            let denied = in_any(plugin.deny, seen.ip_bits)
+            let unlisted = !plugin.allow.is_empty() && !in_any(plugin.allow, seen.ip_bits)
+            if denied || unlisted {
+                let message = if plugin.message.is_empty() { "IP address not allowed: ${seen.ip}" } else { plugin.message.clone() }
+                return reply(plugin.status.to_u16(), message, [])
+            }
+        } else if plugin.name == "rate-limiting" {
+            let client = if plugin.by_ip || consumer.is_empty() { seen.ip.clone() } else { consumer.clone() }
+            let who = "${route.name}|$client"
+            let (allowed, told) = counters.with { mut w => rate_check(mut w, who, plugin.limits, seen.now_s) }
+            if !plugin.hide_client_headers {
+                for h in told {
+                    down.push(h.clone())
+                }
+            }
+            if !allowed { return reply(plugin.status.to_u16(), plugin.message, []) }
+        } else if plugin.name == "request-transformer" {
+            for h in plugin.add_headers {
+                if req.header(h.name) is .None { added.push(h.clone()) }
+            }
+        } else if plugin.name == "request-termination" {
+            return reply(plugin.status.to_u16(), plugin.message, [])
+        }
+    }
+
+    let rest = upstream_path(route.base_path, route.prefix, route.strip_path, seen.path)
+    let sent_query = if hidden.is_empty() { query.clone() } else { query_without(query, hidden) }
+    if !sent_query.is_empty() {
+        rest.push("?")
+        rest.push(sent_query)
+    }
+    let turns = route.origins.len()
+    let first = route.origins[seen.turn % turns].clone()
+    let out = upstream_request(req, route, "$first$rest", headers, added, hidden, seen)
+        ?? return reply(400, "Bad request", [])
+    // One fallback per other target, for when this one refuses the connection.
+    let tried: Vec<str> = [first]
+    for step in 1..turns {
+        if tried.len() > route.retries { break }
+        let origin = route.origins[(seen.turn + step) % turns].clone()
+        if tried.contains(origin) { continue }
+        if upstream_request(req, route, "$origin$rest", headers, added, hidden, seen) is .Some(spare) {
+            out.fallbacks.push(move spare)
+        }
+        tried.push(origin)
+    }
+    http.Outcome.Pipe { upstream: move out }
+}
+
+priv fn upstream_request(
+    req: http.Request,
+    route: Route,
+    url: str,
+    headers: Vec<Kv>,
+    added: Vec<Kv>,
+    hidden: Vec<str>,
+    seen: Arrival,
+) -> Option<http.ClientRequest> {
+    let out = http.ClientRequest.new(req.method(), url)
+    try {
+        let forwarded: str = ""
+        for h in headers {
+            if h.name.eq_ignore_ascii_case("x-forwarded-for") { forwarded = "${h.value}, " }
+            if dropped(h.name) || hidden.any({ name => h.name.eq_ignore_ascii_case(name) }) { continue }
+            out = out.with_added_header(h.name, h.value)?
+        }
+        for h in added {
+            out = out.with_header(h.name, h.value)?
+        }
+        if route.preserve_host && !seen.host.is_empty() { out = out.with_header("Host", seen.host)? }
+        out = out.with_header("X-Forwarded-For", "$forwarded${seen.ip}")?
+        out = out.with_header("X-Real-IP", seen.ip)?
+        out = out.with_header("X-Forwarded-Proto", seen.scheme)?
+        out = out.with_header("X-Forwarded-Port", "${seen.port}")?
+        out = out.with_header("X-Forwarded-Path", seen.raw_path)?
+        out = out.with_header("X-Forwarded-Host", seen.bare_host)?
+        if route.strip_path && route.prefix != "/" && !route.prefix.is_empty() {
+            out = out.with_header("X-Forwarded-Prefix", route.prefix)?
+        }
+        let body = req.body_bytes()
+        if body.len() > 0 { out = out.with_bytes_body(body.to_vec()) }
+        // No overall deadline and no response cap: like Kong, only a stalled upstream times out.
+        let timeout = http.ClientTimeout {
+            connect_ms: route.connect_ms,
+            headers_ms: route.read_ms,
+            total_ms: 0,
+            idle_ms: route.read_ms,
+        }
+        .Some(out.with_timeout(timeout).with_max_response_bytes(std.u64.MAX))
+    } catch {
+        _ => .None,
+    }
+}
+
+priv layer Exchange.Gateway(conf: Conf, counters: std.sync.Mutex<Map<str, Window>>, worker: u64, scheme: str, port: u16): http.Exchange needs { std.sys.Clock, std.os.Libc } {
+    /// Response headers owed to requests still in flight on this worker.
+    let pending: std.sync.Mutex<Map<u64, Vec<Kv>>> = std.sync.Mutex.new(Map.new())
+
+    /// The same, for headers that must not replace one the response already has.
+    let defaults: std.sync.Mutex<Map<u64, Vec<Kv>>> = std.sync.Mutex.new(Map.new())
+
+    /// Load-balancer position per route. Per worker, like Kong's.
+    let turns: std.sync.Mutex<Map<u64, u64>> = std.sync.Mutex.new(Map.new())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let methods: Vec<http.Method> = [.Get, .Post, .Put, .Delete, .Patch, .Options]
+        let id = ANY_PATH
+        for m in methods {
+            b.add(m, "/", id)?
+            b.add(m, "/*rest", id + 1)?
+            id += 2
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let method = method_name(req.method())
+        let path = normalize(std.bytes.to_str(req.path()) ?? "/")
+        let host = req.header("Host") ?? ""
+        let bare = if host.contains(":") { host.split(":")[0].clone() } else { host.clone() }
+        let at = route_index(conf, method, bare, path)
+            ?? return reply(404, "no Route matched with those values", [])
+        // Like Kong, an http-only route also answers over TLS; only https-only turns plain HTTP away.
+        if scheme == "http" && !conf.routes[at].http {
+            let status = conf.routes[at].redirect_status.to_u16()
+            if status == 426 {
+                return reply(426, "Please use HTTPS protocol", [
+                    Kv { name: "Upgrade", value: "TLS/1.2, HTTP/1.1" },
+                ])
+            }
+            let target = std.bytes.to_str(req.path()) ?? "/"
+            let query = std.bytes.to_str(req.query()) ?? ""
+            let location = if query.is_empty() { "https://$bare$target" } else { "https://$bare$target?$query" }
+            let response = http.Response.text(status, "")
+                .with_content_type("text/html")
+                .with_header("Location", location)
+            return http.Outcome.Reply(move response)
+        }
+        let ip_bits = peer_ip(req.peer_fd) ?? return reply(403, "Cannot identify the client IP address", [])
+        let turn = turns.with { mut t =>
+            let n = t.lookup(at) ?? 0
+            t.insert(at, n + 1)
+            n
+        }
+        let wall = std.time.wall_ns()
+        let seen = Arrival {
+            ip: format_ipv4(ip_bits),
+            ip_bits,
+            scheme: scheme.clone(),
+            port,
+            path,
+            raw_path: std.bytes.to_str(req.path()) ?? "/",
+            host,
+            bare_host: bare,
+            request_tag: "$worker-${meta.start_ns}-${meta.request_id}",
+            turn,
+            now_s: (wall / 1_000_000_000).to_u64(),
+        }
+        let down: Vec<Kv> = []
+        let soft: Vec<Kv> = []
+        let outcome = run_route(conf, at, req, seen, counters, mut down, mut soft)
+        if !down.is_empty() {
+            pending.with { mut p => p.insert(meta.request_id, down.clone()) }
+        }
+        if !soft.is_empty() {
+            defaults.with { mut p => p.insert(meta.request_id, soft.clone()) }
+        }
+        outcome
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let owed = pending.with { mut p => p.remove(meta.request_id) }
+        if owed is .Some(list) {
+            for h in list {
+                head.headers.set(h.name, h.value) ?? ()
+            }
+        }
+        let wanted = defaults.with { mut p => p.remove(meta.request_id) }
+        if wanted is .Some(list) {
+            for h in list {
+                if !head.headers.contains(h.name) { head.headers.set(h.name, h.value) ?? () }
+            }
+        }
+    }
+}
+
+priv struct Stop {
+    message: str,
+}
+
+/// PEM files for the TLS listener; `port == 0` means no TLS.
+pub struct TlsFiles {
+    pub port: u16 = 0,
+    pub cert: str = "",
+    pub key: str = "",
+}
+
+priv fn tls_server(files: TlsFiles) -> tls.TlsServer needs { std.sys.Fs } fails { Stop } {
+    let chain = std.sys.Fs.read(files.cert) catch { _ => fail Stop { message: "cannot read ${files.cert}" } }
+    let key = std.sys.Fs.read(files.key) catch { _ => fail Stop { message: "cannot read ${files.key}" } }
+    try {
+        let identity = tls.ServerIdentity.from_pem(chain, key, ["localhost"])?
+        tls.TlsServer.from_config(tls.ServerConfig {
+            identities: [move identity],
+            fallback: .Some(0),
+            alpn: ["http/1.1"],
+            // The suite Kong negotiates, so both do the same record crypto.
+            suites: [.Aes256GcmSha384],
+        })?
+    } catch {
+        err => fail Stop { message: "the TLS certificate or key was refused: $err" },
+    }
+}
+
+/// One reactor. `files.port != 0` makes it the TLS listener.
+priv fn serve_one(
+    conf: Conf,
+    counters: std.sync.Mutex<Map<str, Window>>,
+    worker: u64,
+    port: u16,
+    files: TlsFiles,
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs,
+    std.os.Libc, http.HostLookup,
+} {
+    let secure = files.port != 0
+    let listen_port = if secure { files.port } else { port }
+    let listener = http.listen_reuseport_on(http.ANY_ADDR, listen_port) catch {
+        _ => { std.sys.Stdio.eprintln("worker $worker could not listen on :$listen_port"); return },
+    }
+    // ponytail: bodies are buffered in memory (Kong spills to disk), so this is a ceiling, not unlimited.
+    let config = http.ServerConfig { port: listen_port, max_conns: 10_000, config: http.Config { max_body: 134_217_728 } }
+    let (srv, handle) = http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr: http.ANY_ADDR, port: listen_port }, move config)
+    defer handle.release()
+    let client = http.ClientReactorConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        max_idle_per_host: 256,
+        max_idle_total: 1024,
+    }
+    let pipe = http.PipeConfig { client, max_in_flight: 10_000 }
+    let scheme = if secure { "https" } else { "http" }
+    provide {
+        http.SseHub.None, http.WorkerLane.None, http.Ticker.None, http.PipeLane.Live(pipe),
+        Exchange.Gateway(conf, counters, worker, scheme, listen_port),
+    } {
+        try {
+            if secure {
+                srv.run_tls(tls_server(files)?)?
+            } else {
+                srv.run()?
+            }
+        } catch {
+            Stop { message } => std.sys.Stdio.eprintln(message),
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("worker $worker stopped: $kind"),
+            _ => std.sys.Stdio.eprintln("worker $worker: route conflict"),
+        }
+    }
+}
+
+/// `gw CONFIG [PORT] [WORKERS] [TLS_PORT CERT KEY]`
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.HostLookup.Cached(300_000_000_000) } {
+        try {
+            let args = std.os.args()
+            if args.len() == 0 { fail Stop { message: "usage: gw CONFIG [PORT] [WORKERS] [TLS_PORT CERT KEY]" } }
+            let text = std.sys.Fs.read_text(args[0])?
+            let conf = load(text)?
+            let port: u16 = if args.len() > 1 { std.num.parse_u64(args[1])?.to_u16() } else { 8000 }
+            let workers: u64 = if args.len() > 2 { std.num.parse_u64(args[2])? } else { 1 }
+            let files = if args.len() > 5 {
+                TlsFiles { port: std.num.parse_u64(args[3])?.to_u16(), cert: args[4].clone(), key: args[5].clone() }
+            } else {
+                TlsFiles {}
+            }
+            // Fail at startup, not inside a worker, when the certificate is unusable.
+            if files.port != 0 { tls_server(files)?.close() }
+            std.sys.Stdio.eprintln("gw listening on :$port (tls :${files.port}) with $workers workers, ${conf.routes.len()} routes")
+            let counters: std.sync.Mutex<Map<str, Window>> = std.sync.Mutex.new(Map.new())
+            let plain = TlsFiles {}
+            scope {
+                let jobs = Vec.new_linear()
+                for i in 0..workers {
+                    jobs.push_linear(fork { serve_one(conf, counters, i, port, plain) })
+                    if files.port != 0 {
+                        jobs.push_linear(fork { serve_one(conf, counters, i, port, files) })
+                    }
+                }
+                Vec.drain_with(move jobs) { move job => std.tasks.Task.join_ok(move job) }
+            }
+            let _ = std.sync.Mutex.into_inner(move counters)
+            0
+        } catch {
+            ConfigError { message } => { std.sys.Stdio.eprintln("config: $message"); 2 },
+            Stop { message } => { std.sys.Stdio.eprintln(message); 2 },
+            _ => { std.sys.Stdio.eprintln("startup failed"); 2 },
+        }
+    }
+}
