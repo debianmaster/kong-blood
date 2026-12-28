@@ -705,72 +705,38 @@ priv layer TlsSocketTransport(tls: TlsServerTransport): SocketTransportOps needs
 
     fn interest(fd: i32, base: std.sys.Interest) -> std.sys.Interest {
         std.sync.Mutex.with<TlsServerState, std.sys.Interest>(tls.state, |mut st: TlsServerState| -> std.sys.Interest {
-            let TakenPeer.Found { idx, peer } = tls_take_peer(mut st, fd) else { return base }
-            match move peer {
-                TlsPeer.Handshake { hs, fd: sfd, rx, tx, sent, deadline_ms } => {
-                    let b: std.sys.Interest = if sent < tx.len() { base.with(.Writable) } else { base }
-                    tls_put_peer(mut st, idx, TlsPeer.Handshake { hs, fd: sfd, rx, tx, sent, deadline_ms })
-                    b
-                },
-                TlsPeer.Open { stream, rx_buf, rx_at, write_dl } => {
-                    let b: std.sys.Interest = if stream.wants_write() {
-                        if stream.peer_closed() { std.sys.Interest.of(.Writable) } else { base.with(.Writable) }
-                    } else {
-                        base
-                    }
-                    tls_put_peer(mut st, idx, TlsPeer.Open { stream, rx_buf, rx_at, write_dl })
-                    b
-                },
-                TlsPeer.Draining { wire, deadline_ms } => {
-                    tls_put_peer(mut st, idx, TlsPeer.Draining { wire, deadline_ms })
-                    std.sys.Interest.of(.Writable)
-                },
-                TlsPeer.HalfClosed { fd: sfd, drained } => {
-                    tls_put_peer(mut st, idx, TlsPeer.HalfClosed { fd: sfd, drained })
+            let .Some(idx) = st.by_fd.get_cloned(fd) else { return base }
+            match st.peers[idx] {
+                TlsPeer.Handshake { tx, sent, .. } => if sent < tx.len() { base.with(.Writable) } else { base },
+                TlsPeer.Open { stream, .. } => if stream.wants_write() {
+                    if stream.peer_closed() { std.sys.Interest.of(.Writable) } else { base.with(.Writable) }
+                } else {
                     base
                 },
-                TlsPeer.Empty => base,
+                TlsPeer.Draining { .. } => std.sys.Interest.of(.Writable),
+                _ => base,
             }
         })
     }
 
     fn has_buffered_read(fd: i32) -> bool {
         std.sync.Mutex.with<TlsServerState, bool>(tls.state, |mut st: TlsServerState| -> bool {
-            let TakenPeer.Found { idx, peer } = tls_take_peer(mut st, fd) else { return false }
-            match move peer {
-                TlsPeer.Open { stream, rx_buf, rx_at, write_dl } => {
-                    let more: bool = rx_at < rx_buf.len() || (!stream.peer_closed() && !stream.needs_recv())
-                    tls_put_peer(mut st, idx, TlsPeer.Open { stream, rx_buf, rx_at, write_dl })
-                    more
-                },
-                other => {
-                    tls_put_peer(mut st, idx, move other)
-                    false
-                },
+            let .Some(idx) = st.by_fd.get_cloned(fd) else { return false }
+            match st.peers[idx] {
+                TlsPeer.Open { stream, rx_buf, rx_at, .. } => rx_at < rx_buf.len() || (!stream.peer_closed() && !stream.needs_recv()),
+                _ => false,
             }
         })
     }
 
     fn deadline(fd: i32) -> Option<u64> {
         std.sync.Mutex.with<TlsServerState, Option<u64>>(tls.state, |mut st: TlsServerState| -> Option<u64> {
-            let TakenPeer.Found { idx, peer } = tls_take_peer(mut st, fd) else { return Option.None }
-            match move peer {
-                TlsPeer.Handshake { hs, fd: sfd, rx, tx, sent, deadline_ms } => {
-                    tls_put_peer(mut st, idx, TlsPeer.Handshake { hs, fd: sfd, rx, tx, sent, deadline_ms })
-                    Option.Some(deadline_ms)
-                },
-                TlsPeer.Open { stream, rx_buf, rx_at, write_dl } => {
-                    tls_put_peer(mut st, idx, TlsPeer.Open { stream, rx_buf, rx_at, write_dl })
-                    write_dl
-                },
-                TlsPeer.Draining { wire, deadline_ms } => {
-                    tls_put_peer(mut st, idx, TlsPeer.Draining { wire, deadline_ms })
-                    Option.Some(deadline_ms)
-                },
-                other => {
-                    tls_put_peer(mut st, idx, move other)
-                    Option.None
-                },
+            let .Some(idx) = st.by_fd.get_cloned(fd) else { return Option.None }
+            match st.peers[idx] {
+                TlsPeer.Handshake { deadline_ms, .. } => Option.Some(deadline_ms),
+                TlsPeer.Open { write_dl, .. } => write_dl,
+                TlsPeer.Draining { deadline_ms, .. } => Option.Some(deadline_ms),
+                _ => Option.None,
             }
         })
     }

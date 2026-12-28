@@ -9,27 +9,27 @@ Mean of 2 rounds, 15 s each, `wrk`, keep-alive, 4 workers per gateway. No non-2x
 
 | Scenario | Conns | Kong 3.9 req/s | Blood req/s | Blood vs Kong | Kong p99 | Blood p99 |
 |---|--:|--:|--:|--:|--:|--:|
-| plain proxy | 64 | 111,801 | 137,906 | 1.23x | 1.03 ms | 0.70 ms |
-| plain proxy | 512 | 106,763 | 152,622 | 1.43x | 8.50 ms | 4.46 ms |
-| key-auth | 64 | 85,552 | 131,721 | 1.54x | 1.55 ms | 0.80 ms |
-| key-auth | 512 | 96,447 | 150,417 | 1.56x | 10.30 ms | 4.72 ms |
-| 6 plugins | 64 | 31,425 | 127,286 | 4.05x | 6.65 ms | 0.79 ms |
-| 6 plugins | 512 | 38,600 | 130,426 | 3.38x | 38.89 ms | 5.18 ms |
-| load balanced | 64 | 111,133 | 130,010 | 1.17x | 1.04 ms | 0.77 ms |
-| load balanced | 512 | 109,765 | 143,413 | 1.31x | 7.97 ms | 4.97 ms |
-| TLS, plain proxy | 64 | 94,669 | 84,416 | **0.89x** | 1.46 ms | 1.12 ms |
-| TLS, plain proxy | 512 | 86,238 | 84,851 | **0.98x** | 12.96 ms | 8.19 ms |
-| TLS, 6 plugins | 64 | 28,550 | 78,362 | 2.74x | 7.40 ms | 1.15 ms |
-| TLS, 6 plugins | 512 | 32,963 | 77,127 | 2.34x | 46.61 ms | 8.87 ms |
-| new TLS handshake per request | 64 | 4,232 | 3,376 | **0.80x** | 7.06 ms | 13.17 ms |
+| plain proxy | 64 | 113,520 | 136,572 | 1.20x | 1.07 ms | 0.78 ms |
+| plain proxy | 512 | 106,184 | 150,003 | 1.41x | 8.84 ms | 4.85 ms |
+| key-auth | 64 | 88,624 | 134,892 | 1.52x | 1.48 ms | 0.82 ms |
+| key-auth | 512 | 87,472 | 149,049 | 1.70x | 11.21 ms | 4.62 ms |
+| 6 plugins | 64 | 30,718 | 117,831 | 3.84x | 7.08 ms | 1.19 ms |
+| 6 plugins | 512 | 36,879 | 122,832 | 3.33x | 42.99 ms | 7.90 ms |
+| load balanced | 64 | 98,239 | 116,197 | 1.18x | 2.97 ms | 4.25 ms |
+| load balanced | 512 | 101,211 | 130,371 | 1.29x | 13.09 ms | 9.67 ms |
+| TLS, plain proxy | 64 | 83,675 | 102,088 | 1.22x | 4.45 ms | 4.20 ms |
+| TLS, plain proxy | 512 | 87,288 | 113,156 | 1.30x | 14.88 ms | 7.17 ms |
+| TLS, 6 plugins | 64 | 27,305 | 96,088 | 3.52x | 7.68 ms | 1.38 ms |
+| TLS, 6 plugins | 512 | 30,256 | 91,868 | 3.04x | 49.20 ms | 8.55 ms |
 
-- **TLS:** Blood loses its lead on the plain TLS proxy (about 40% slower than its own cleartext).
-  Both negotiate TLS 1.3, AES-256-GCM, x25519, the same P-256 certificate.
-- **Handshake row is inconclusive for capacity:** neither gateway used much more than 1 of 4 cores,
-  so something else limited it. Only the latency difference is worth noting.
-- **Memory:** Kong about 600 to 640 MiB, Blood 34 to 56 MiB. CPU about 400% for both, except handshakes.
+- **TLS:** Blood leads Kong by 1.22x to 1.30x on the plain TLS proxy, after the connection-copy fix
+  in `vendor/http/server/tls_transport.blood` (+36% at 512 connections against the run before it,
+  `bench/results-report.csv`). It is still about 25% below Blood's own cleartext; `read` and `write`
+  still copy. Both negotiate TLS 1.3, AES-256-GCM, x25519, the same P-256 certificate.
+- **New handshake per request: discarded.** Another load on the machine made rounds differ by up to
+  114%.
+- **Memory:** Kong about 600 to 640 MiB, Blood 36 to 58 MiB. CPU about 400% for both.
 - Upstream alone served about 650k req/s. Raw data: `bench/results.csv`.
-- Measured after the parity work below; Blood's throughput stayed within 7% of the earlier run.
 
 "6 plugins" = key-auth, ip-restriction, rate-limiting (local), correlation-id, request- and
 response-transformer.
@@ -97,9 +97,10 @@ ports, header and SNI route matching, Lua custom plugins.
 
 ## Library changes
 
-`vendor/http` is Blood's `pkg/http` at `v0.0.25` (MIT) with four changes, all in
+`vendor/http` is Blood's `pkg/http` at `v0.0.25` (MIT) with five changes, all in
 `vendor/kong-blood.patch`: the client socket is exposed (`peer_fd`), a proxy may send its own `Host`,
-upstream failures answer with Kong's JSON bodies, and failed connections try a fallback request.
+upstream failures answer with Kong's JSON bodies, failed connections try a fallback request, and
+read-only TLS queries no longer copy the connection.
 
 ## Run
 
@@ -110,3 +111,7 @@ sh parity.sh                 # same requests to both; exits 1 because of the thr
 ./bench.sh > results.csv     # about 30 minutes
 docker compose down
 ```
+
+## Licence
+
+Apache 2.0, as Kong (`LICENSE`). `vendor/http` stays under Blood's MIT licence (`vendor/http/LICENSE`).
